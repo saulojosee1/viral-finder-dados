@@ -1,6 +1,6 @@
 """
-filter.py — Critérios para Engenharia de Dados (≥ 5 min, ≤ 180 dias, ≥ 15k views, ≥ 500/dia)
-            + filtro de relevância temática + limpeza de idioma (PT/EN/ES)
+filter.py — Critérios para Engenharia de Dados (≥ 5 min, ≤ 365 dias, ≥ 5k views, ≥ 100/dia)
+            + filtro de relevância FORTE/FRACA + limpeza de idioma (PT/EN/ES)
 """
 import re
 import logging
@@ -18,6 +18,9 @@ YOUTUBE_CATEGORIES = {
     "28": "Ciência & Tecnologia",
 }
 
+# Categorias do YouTube que NUNCA são engenharia de dados
+REJECT_CATEGORIES = {"1", "2", "10", "15", "17", "19", "20", "23", "25"}
+
 LANG_LABEL = {"pt": "Português 🇧🇷", "en": "English 🇺🇸", "es": "Español 🇪🇸"}
 
 LANG_MAP = {
@@ -26,7 +29,6 @@ LANG_MAP = {
     "es": "es", "es-419": "es", "es-mx": "es", "es-ar": "es", "es-co": "es", "es-es": "es",
 }
 
-# Rejeita títulos em scripts não-latinos ou idiomas fora de PT/EN/ES (ex: indonésio, vietnamita)
 NON_TARGET_TEXT_RE = re.compile(
     r"[\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF"
     r"\u0102\u0103\u0110\u0111\u0128\u0129\u0168\u0169\u01A0\u01A1\u01AF\u01B0\u1EA0-\u1EF9]"
@@ -35,7 +37,7 @@ INDONESIAN_HINT_RE = re.compile(r"\b(yang|untuk|dari|dengan|adalah|cara membuat|
 
 
 def detect_lang(stat: dict, search_lang: str) -> str | None:
-    """Retorna 'pt', 'en', 'es' ou None se o vídeo claramente for de outro idioma."""
+    """Retorna 'pt', 'en', 'es' ou None se o vídeo for de outro idioma."""
     for field in ("defaultAudioLanguage", "defaultLanguage"):
         raw = stat.get(field, "").lower().strip()
         if not raw:
@@ -66,10 +68,26 @@ def is_excluded(text: str) -> bool:
 
 
 def is_data_relevant(stat: dict) -> bool:
-    """Garante que título, tags ou descrição pertençam ao universo de Engenharia de Dados / Dados."""
+    """Verifica relevância real para Engenharia de Dados usando sistema FORTE/FRACA.
+
+    - 1 keyword FORTE = aprovado (termos inequívocos como 'airflow', 'data warehouse')
+    - 2+ keywords FRACAS = aprovado (termos ambíguos como 'python', 'sql', 'snowflake')
+    - Apenas 1 keyword FRACA = reprovado (pode ser qualquer coisa)
+    """
     tags = " ".join(stat.get("tags", []))
     haystack = f"{stat.get('title', '')} {stat.get('description', '')} {tags}".lower()
-    return any(kw in haystack for kw in config.DATA_RELEVANCE_KEYWORDS)
+
+    # 1. Se tem pelo menos 1 keyword FORTE → aprovado
+    for kw in config.STRONG_RELEVANCE:
+        if kw in haystack:
+            return True
+
+    # 2. Se tem 2+ keywords FRACAS → aprovado
+    weak_hits = sum(1 for kw in config.WEAK_RELEVANCE if kw in haystack)
+    if weak_hits >= 2:
+        return True
+
+    return False
 
 
 def is_channel_new(ch: dict) -> bool:
@@ -95,7 +113,7 @@ def calc_views_per_day(views: int, published_at: str) -> float:
 
 
 def classify_data_niche(stat: dict, search_term: str) -> str:
-    """Classifica o vídeo nos subnichos de Engenharia de Dados configurados."""
+    """Classifica o vídeo nos subnichos de Engenharia de Dados."""
     tags = " ".join(stat.get("tags", []))
     haystack = f"{stat.get('title', '')} {tags} {search_term}".lower()
 
@@ -120,11 +138,20 @@ def extract_matched_topics(stat: dict) -> list[str]:
     haystack = f"{stat.get('title', '')} {tags}".lower()
     found = []
     seen = set()
+    # Prioriza keywords fortes
+    for kw in config.STRONG_RELEVANCE:
+        if len(kw) < 3:
+            continue
+        if kw in haystack and kw not in seen:
+            seen.add(kw)
+            found.append(kw)
+            if len(found) >= 5:
+                return found
     for _, keywords in config.DATA_SUBNICHES:
         for kw in keywords:
             if len(kw) < 3:
                 continue
-            if re.search(rf"\b{re.escape(kw)}\b", haystack) and kw not in seen:
+            if kw in haystack and kw not in seen:
                 seen.add(kw)
                 found.append(kw)
                 if len(found) >= 5:
@@ -149,13 +176,22 @@ def filter_videos(raw: list[dict], video_stats: dict, channel_details: dict,
         if not stat or not ch:
             continue
 
-        # Exclui apenas off-topic (GTA 6, gameplay, #shorts)
+        # Rejeitar categorias impossíveis (Música, Games, Esportes, etc.)
+        if stat.get("categoryId", "") in REJECT_CATEGORIES:
+            continue
+
+        # Exclui off-topic (artesanato, GTA 6, K-pop, política, gameplay)
         tags_text = " ".join(stat.get("tags", []))
         full_text = f"{stat['title']} {stat.get('description', '')} {tags_text} {ch['channelTitle']}"
         if is_excluded(full_text):
             continue
 
-        # Garante aderência real ao tema Engenharia de Dados / Dados
+        # Idioma real dentro de PT / EN / ES (bloqueia russo, indonésio, etc.)
+        detected_lang = detect_lang(stat, lang)
+        if detected_lang is None:
+            continue
+
+        # FILTRO PRINCIPAL: relevância real para Engenharia de Dados
         if not is_data_relevant(stat):
             continue
 
@@ -164,22 +200,17 @@ def filter_videos(raw: list[dict], video_stats: dict, channel_details: dict,
         if dur < config.VIDEO_MIN_DURATION_SECONDS:
             continue
 
-        # Canal jovem (<= 180 dias)
+        # Canal jovem (<= 365 dias)
         if not is_channel_new(ch):
             continue
 
-        # Views mínimas (>= 15k)
+        # Views mínimas (>= 5k)
         if stat["viewCount"] < config.VIDEO_MIN_VIEWS:
             continue
 
-        # Velocidade média (>= 500 views/dia)
+        # Velocidade média (>= 100 views/dia)
         vpd = calc_views_per_day(stat["viewCount"], stat["publishedAt"])
         if vpd < config.VIDEO_MIN_VIEWS_PER_DAY:
-            continue
-
-        # Idioma real dentro de PT / EN / ES
-        detected_lang = detect_lang(stat, lang)
-        if detected_lang is None:
             continue
 
         niche = classify_data_niche(stat, search_term)
